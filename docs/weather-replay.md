@@ -38,7 +38,11 @@
 
 ## 气象地球与三维产品
 
-`/workspace?topic=weather` 默认使用 [cambecc/earth](https://github.com/cambecc/earth) 的交互地球。左栏支持风、洋流、波浪及各自的覆盖指标，进入或切换时自动运行动画。GFS 地表风和 OSCAR 洋流显示各自的有效时刻。波浪使用 [NOAA GFS-Wave](https://www.nco.ncep.noaa.gov/pmb/products/wave/) 2022-03-22 00 UTC 起报的五个历史时次（06–18 UTC，每 3 小时一帧），以主波周期和方向绘制传播中的波峰，另有有效波高着色。档案由 0.25° 原场抽样至 1°，保留陆地及其他缺测掩膜。通过 `scripts/build-earth-waves.py` 可用 NumPy 与 PyGRIB 重新归档。
+`/workspace?topic=weather` 默认使用 [cambecc/earth](https://github.com/cambecc/earth) 的交互地球。默认 10 米风场通过 `/api/weather-earth?metric=wind&actual=1` 读取 NOAA GFS 全球 0.5° 网格。NOAA 每 6 小时起报一次，当前界面使用最近可用起报的 +3 小时预报。旁边显示起报时间、有效时间、网格间距和数据状态。地球打开期间每 15 分钟检查更新。更新失败时继续使用上次成功解码的网格，并标注为缓存预报。没有该缓存时，地球回退到标有真实有效时间的 1° 历史风场。
+
+部署时安装 [wgrib2](https://www.cpc.ncep.noaa.gov/products/tools/wgrib2/index.html)，放入 Web 进程的 PATH 或通过 `WEATHER_WGRIB2` 指向可执行文件。使用 `WEATHER_EARTH_CACHE_DIR` 指定 Web 进程可写且跨发布保留的目录。可用 `npm run weather:update` 手动预热，或按部署调度定时刷新。通过 `/api/weather-earth?request=status` 检查解码器、缓存和最近一次更新。已解码的网格、来源和时间一起发布，失败时保留上一次成功发布。请求 `actual=1` 时，如果没有真实 NOAA 格点，API 返回 HTTP 503。兼容旧调用的演示场带有 `dataStatus: "sample-fallback"`。
+
+洋流使用 OSCAR 历史场。波浪使用 [NOAA GFS-Wave](https://www.nco.ncep.noaa.gov/pmb/products/wave/) 2022-03-22 00 UTC 起报的五个历史时次（06–18 UTC，每 3 小时一帧），以主波周期和方向绘制传播中的波峰，另有有效波高着色。档案由 0.25° 原场抽样至 1°，保留陆地及其他缺测掩膜。通过 `scripts/build-earth-waves.py` 可用 NumPy 与 PyGRIB 重新归档。
 
 气象地球右侧的「空间对照」并排显示同一有效时刻的 ERA5 再分析与 NOAA GFS 历史预报，提供 T2m、U10、Z500 与 T850，每行使用相同的投影、空间范围和色标。对照使用独立的历史时轴，四个时次为 2022-03-22 06、12、18 UTC 和次日 00 UTC。左侧图层筛选、动画及投影控制气象地球。手机端可从地球下方展开空间对照。已有 `weatherMode=comparison` 链接进入合并后的页面，`weather` 与 `replay` 链接仍可恢复原地球状态和回放场景。
 
