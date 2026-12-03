@@ -880,7 +880,7 @@
                 // Combine both grid descriptions together with a " + " if their qualifiers are the same.
                 description = (pd.qualifier === od.qualifier ? pd.name : pd.name + pd.qualifier) + " + " + description;
             }
-            center = grids.overlayGrid.source;
+            center = grids.primaryGrid.dataStatus ? grids.primaryGrid.source : grids.overlayGrid.source;
         }
         d3.select("#data-layer").text(description);
         d3.select("#data-center").text(center);
@@ -1254,7 +1254,27 @@
         d3.select("#nav-forward-more" ).on("click", navigate.bind(null, +10));
         d3.select("#nav-backward"     ).on("click", navigate.bind(null, -1));
         d3.select("#nav-forward"      ).on("click", navigate.bind(null, +1));
-        d3.select("#nav-now").on("click", function() { configuration.save({date: "current", hour: ""}); });
+        function isCurrentWind() {
+            return configuration.get("param") === "wind" && configuration.get("date") === "current"
+                && configuration.get("surface") === "surface" && configuration.get("level") === "level";
+        }
+        d3.select("#nav-now").on("click", function() {
+            if (isCurrentWind()) gridAgent.submit(buildGrids);
+            else configuration.save({date: "current", hour: ""});
+        });
+        if (workspace) {
+            window.setInterval(function() {
+                if (!workspaceVisible || document.hidden || !isCurrentWind()) return;
+                µ.loadJson("/api/weather-earth?request=manifest").then(function(manifest) {
+                    var active = (gridAgent.value() || {}).primaryGrid;
+                    var available = manifest.refreshStatus === "live" || manifest.refreshStatus === "cached";
+                    if (available && isCurrentWind() && (!active || active.date.toISOString() !== manifest.validTimeUtc
+                            || active.dataStatus !== manifest.refreshStatus)) {
+                        gridAgent.submit(buildGrids);
+                    }
+                }).otherwise(function() {});
+            }, 15 * 60 * 1000);
+        }
 
         d3.select("#option-show-grid").on("click", function() {
             configuration.save({showGridPoints: !configuration.get("showGridPoints")});

@@ -43,6 +43,8 @@ export type WeatherFieldBase = {
   generatedAt: string;
   validTimeUtc: string;
   source: string;
+  sourceUrl?: string;
+  dataStatus?: "live" | "cached" | "sample-fallback";
   header: WeatherGridHeader;
   encoding: WeatherEncoding;
   stats: {
@@ -74,6 +76,7 @@ export type WeatherManifestMetric = WeatherMetricMeta & {
 export type WeatherManifest = {
   generatedAt: string;
   source: "GFS";
+  sourceUrl?: string;
   runTimeUtc: string;
   forecastHour: number;
   validTimeUtc: string;

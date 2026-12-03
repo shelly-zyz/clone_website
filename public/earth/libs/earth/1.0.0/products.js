@@ -180,11 +180,38 @@ var products = function() {
         });
     }
 
+    function loadCurrentWind(archivePath) {
+        return µ.loadJson("/api/weather-earth?metric=wind&actual=1").then(function(field) {
+            if (field.source !== "GFS" || field.kind !== "vector" ||
+                    (field.dataStatus !== "live" && field.dataStatus !== "cached")) {
+                throw new Error("NOAA GFS wind unavailable");
+            }
+            var h = field.header, e = field.encoding;
+            var status = field.dataStatus === "cached" ? "缓存预报" : "近实时预报";
+            var header = _.extend({}, h, {
+                dataStatus: field.dataStatus,
+                centerName: "NOAA GFS · " + h.dx + "° · " + status
+            });
+            function decode(value) {
+                return value === e.missingValue ? null : e.offset + value * e.scale;
+            }
+            return [{header: header, data: field.u.map(decode)}, {data: field.v.map(decode)}];
+        }).otherwise(function() {
+            return µ.loadJson(archivePath).then(function(records) {
+                records[0].header.dataStatus = "archive";
+                records[0].header.centerName = "NOAA GFS · " + records[0].header.dx + "° · 历史风场";
+                return records;
+            });
+        });
+    }
+
     var FACTORIES = {
 
         "wind": {
             matches: _.matches({param: "wind"}),
             create: function(attr) {
+                var archivePath = gfs1p0degPath(attr, "wind", attr.surface, attr.level);
+                var currentSurface = attr.date === "current" && attr.surface === "surface" && attr.level === "level";
                 return buildProduct({
                     field: "vector",
                     type: "wind",
@@ -192,7 +219,13 @@ var products = function() {
                         name: {en: "风速", ja: "風速"},
                         qualifier: {en: " @ " + describeSurface(attr), ja: " @ " + describeSurfaceJa(attr)}
                     }),
-                    paths: [gfs1p0degPath(attr, "wind", attr.surface, attr.level)],
+                    paths: [archivePath],
+                    load: function(cancel) {
+                        var product = this;
+                        return (currentSurface ? loadCurrentWind(archivePath) : µ.loadJson(archivePath)).then(function(file) {
+                            return cancel.requested ? null : _.extend(product, buildGrid(product.builder(file)));
+                        });
+                    },
                     date: gfsDate(attr),
                     builder: function(file) {
                         var uData = file[0].data, vData = file[1].data;
@@ -200,7 +233,7 @@ var products = function() {
                             header: file[0].header,
                             interpolate: bilinearInterpolateVector,
                             data: function(i) {
-                                return [uData[i], vData[i]];
+                                return uData[i] == null || vData[i] == null ? null : [uData[i], vData[i]];
                             }
                         }
                     },
@@ -633,6 +666,7 @@ var products = function() {
     }
 
     function dataSource(header) {
+        if (header.dataStatus) return header.centerName;
         // noinspection FallthroughInSwitchStatementJS
         switch (header.center || header.centerName) {
             case -3:
@@ -749,6 +783,7 @@ var products = function() {
 
         return {
             source: dataSource(header),
+            dataStatus: header.dataStatus,
             referenceTime: reference,
             forecastHour: forecastHour,
             date: date,

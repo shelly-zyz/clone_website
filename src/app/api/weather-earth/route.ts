@@ -15,9 +15,15 @@ import { sampleWeatherField, sampleWeatherManifest } from "@/lib/weather-earth-s
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const cacheDir = path.join(process.cwd(), ".weather-cache");
+const cacheDir = path.resolve(process.env.WEATHER_EARTH_CACHE_DIR || ".weather-cache");
+const decoder = process.env.WEATHER_WGRIB2 || "wgrib2";
 const cacheMaxAgeMs = 75 * 60 * 1000;
+const forecastMaxAgeMs = 9 * 60 * 60 * 1000;
+const retryDelayMs = 10 * 60 * 1000;
 const refreshTimeoutMs = 120 * 1000;
+type CachedManifest = WeatherManifest & { cacheKey?: string };
+type RefreshError = { at: string; message: string };
+const responseHeaders = { "Cache-Control": "no-store" };
 let refreshPromise: Promise<void> | null = null;
 
 const metricKeys = new Set<WeatherMetricKey>(WEATHER_METRICS.map((metric) => metric.key));
@@ -29,11 +35,11 @@ export async function GET(request: Request) {
 
   if (requestType === "manifest") {
     await ensureFreshCache();
-    return NextResponse.json(await readManifest());
+    return NextResponse.json(await readManifest(), { headers: responseHeaders });
   }
 
   if (requestType === "status") {
-    return NextResponse.json(await readStatus());
+    return NextResponse.json(await readStatus(), { headers: responseHeaders });
   }
 
   if (metric) {
@@ -42,69 +48,101 @@ export async function GET(request: Request) {
     }
 
     await ensureFreshCache();
-    return NextResponse.json(await readField(metric));
+    const field = await readField(metric);
+    if (!field && url.searchParams.get("actual") === "1") {
+      return NextResponse.json({ error: "暂无可用的 NOAA GFS 格点。", dataStatus: "unavailable" }, {
+        status: 503, headers: responseHeaders,
+      });
+    }
+    return NextResponse.json(field ?? { ...sampleWeatherField(metric), dataStatus: "sample-fallback" }, {
+      headers: responseHeaders,
+    });
   }
 
   return NextResponse.json({ error: "Expected request=manifest or a metric parameter." }, { status: 400 });
 }
 
 async function ensureFreshCache() {
-  const manifest = await readCachedManifest();
-  const generatedAt = manifest ? Date.parse(manifest.generatedAt) : 0;
-  if (manifest && Number.isFinite(generatedAt) && Date.now() - generatedAt < cacheMaxAgeMs) {
-    return;
-  }
+  const [manifest, failure] = await Promise.all([readCachedManifest(), readRefreshError()]);
+  if (manifest && Date.now() - Date.parse(manifest.generatedAt) < cacheMaxAgeMs) return;
+  if (failure && Date.now() - Date.parse(failure.at) < retryDelayMs) return;
 
   if (!refreshPromise) {
     refreshPromise = runRefreshScript().finally(() => {
       refreshPromise = null;
     });
   }
-
   try {
     await refreshPromise;
   } catch {
-    // The response readers below fall back to cached or sample data.
+    // Keep serving the last complete NOAA snapshot if a refresh fails.
   }
+}
+
+function asCurrentManifest(manifest: CachedManifest, failure: RefreshError | null): CachedManifest {
+  const failed = failure && Date.parse(failure.at) > Date.parse(manifest.generatedAt);
+  const stale = Boolean(failed || Date.now() - Date.parse(manifest.validTimeUtc) > forecastMaxAgeMs);
+  return stale ? { ...manifest, stale, refreshStatus: "cached",
+    message: failed ? failure.message : "最新预报已超过有效更新周期，显示上次取得的 NOAA 网格。" } : manifest;
 }
 
 async function readManifest(): Promise<WeatherManifest> {
-  const manifest = await readCachedManifest();
-  if (manifest) {
-    return manifest;
-  }
-  return sampleWeatherManifest("自动实时气象缓存尚不可用，当前显示内置演示场。");
+  const [manifest, failure] = await Promise.all([readCachedManifest(), readRefreshError()]);
+  return manifest ? asCurrentManifest(manifest, failure)
+    : sampleWeatherManifest(failure?.message ?? "暂未取得 NOAA GFS 预报，接口可返回内置演示场。");
 }
 
-async function readField(metric: WeatherMetricKey): Promise<WeatherField> {
+function fieldPath(manifest: CachedManifest, metric: WeatherMetricKey) {
+  const directory = manifest.cacheKey && /^snapshot-[a-f0-9-]{36}$/.test(manifest.cacheKey)
+    ? path.join(cacheDir, manifest.cacheKey)
+    : cacheDir;
+  return path.join(directory, `${metric}.json`);
+}
+
+async function readField(metric: WeatherMetricKey): Promise<WeatherField | null> {
+  const [manifest, failure] = await Promise.all([readCachedManifest(), readRefreshError()]);
+  if (!manifest) return null;
   try {
-    const raw = await fs.readFile(path.join(cacheDir, `${metric}.json`), "utf8");
-    return JSON.parse(raw) as WeatherField;
+    const raw = await fs.readFile(fieldPath(manifest, metric), "utf8");
+    const field = JSON.parse(raw) as WeatherField;
+    if (field.source !== "GFS" || field.validTimeUtc !== manifest.validTimeUtc) return null;
+    return { ...field, dataStatus: asCurrentManifest(manifest, failure).stale ? "cached" : "live" };
   } catch {
-    return sampleWeatherField(metric);
+    return null;
   }
 }
 
-async function readCachedManifest() {
+async function readCachedManifest(): Promise<CachedManifest | null> {
   try {
     const raw = await fs.readFile(path.join(cacheDir, "manifest.json"), "utf8");
-    return normalizeManifest(JSON.parse(raw) as WeatherManifest);
+    const manifest = JSON.parse(raw) as CachedManifest;
+    return manifest.refreshStatus === "live" && Number.isFinite(Date.parse(manifest.validTimeUtc))
+      ? normalizeManifest(manifest)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readRefreshError(): Promise<RefreshError | null> {
+  try {
+    return JSON.parse(await fs.readFile(path.join(cacheDir, "refresh-error.json"), "utf8")) as RefreshError;
   } catch {
     return null;
   }
 }
 
 async function readStatus(): Promise<WeatherStatus> {
-  const manifest = await readCachedManifest();
-  const generatedAt = manifest ? Date.parse(manifest.generatedAt) : 0;
-  const cacheFresh = Boolean(manifest && Number.isFinite(generatedAt) && Date.now() - generatedAt < cacheMaxAgeMs);
-  const fieldFilesPresent = await metricPresence();
-  const wgrib2 = spawnSync("wgrib2", ["-version"], { encoding: "utf8", windowsHide: true });
-  const versionOutput = `${wgrib2.stdout ?? ""}\n${wgrib2.stderr ?? ""}`;
-  const wgrib2Available = !wgrib2.error
-    && (wgrib2.status === 0 || /\b\d+\.\d+\.\d+\b/.test(versionOutput));
-  const message = manifest?.message
-    ?? (!wgrib2Available ? "未检测到 wgrib2，当前显示内置演示气象场。" : undefined);
+  const [cached, failure] = await Promise.all([readCachedManifest(), readRefreshError()]);
+  const manifest = cached ? asCurrentManifest(cached, failure) : null;
+  const cacheFresh = Boolean(manifest && !manifest.stale && Date.now() - Date.parse(manifest.generatedAt) < cacheMaxAgeMs);
+  const fieldFilesPresent = await metricPresence(cached);
+  const wgrib2 = spawnSync(decoder, ["-version"], { encoding: "utf8", windowsHide: true, timeout: 5_000 });
+  const wgrib2Available = !wgrib2.error && /\b\d+\.\d+\.\d+\b/.test(wgrib2.stdout + wgrib2.stderr);
+  const lastRefreshError = failure && (!manifest || Date.parse(failure.at) > Date.parse(manifest.generatedAt))
+    ? failure.message : undefined;
+  const message = lastRefreshError ?? manifest?.message
+    ?? (!wgrib2Available ? "未检测到 wgrib2，暂无自动更新。" : undefined);
 
   return {
     wgrib2Available,
@@ -114,24 +152,19 @@ async function readStatus(): Promise<WeatherStatus> {
     validTimeUtc: manifest?.validTimeUtc ?? null,
     fieldFilesPresent,
     message,
-    lastRefreshError: manifest?.refreshStatus === "error" || manifest?.refreshStatus === "sample-fallback" ? message : undefined,
+    lastRefreshError,
   };
 }
 
-async function metricPresence() {
-  const entries = await Promise.all(WEATHER_METRICS.map(async (metric) => {
-    try {
-      await fs.stat(path.join(cacheDir, `${metric.key}.json`));
-      return [metric.key, true] as const;
-    } catch {
-      return [metric.key, false] as const;
-    }
+async function metricPresence(manifest: CachedManifest | null) {
+  const entries = await Promise.all(WEATHER_METRICS.map(async ({ key }) => {
+    const present = manifest ? await fs.stat(fieldPath(manifest, key)).then(() => true, () => false) : false;
+    return [key, present] as const;
   }));
-
   return Object.fromEntries(entries) as Record<WeatherMetricKey, boolean>;
 }
 
-function normalizeManifest(manifest: WeatherManifest): WeatherManifest {
+function normalizeManifest(manifest: CachedManifest): CachedManifest {
   const metricMap = new Map(manifest.metrics.map((metric) => [metric.key, metric]));
   return {
     ...manifest,
